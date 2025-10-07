@@ -1,0 +1,36 @@
+## .NET
+bin/
+obj/
+*.user
+*.suo
+*.cache
+*.dll
+*.exe
+*.pdb
+*.userprefs
+*.pidb
+*.nupkg
+*.snupkg
+.vs/
+.vscode/
+*.DotSettings.user
+
+## Rider
+.idea/
+*.sln.iml
+
+## Docker
+docker-compose.override.yml
+
+## OS
+.DS_Store
+Thumbs.db
+
+## IDE
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
+

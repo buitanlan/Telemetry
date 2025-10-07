@@ -1,0 +1,165 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:18-alpine
+    container_name: todo-postgres
+    environment:
+      POSTGRES_DB: tododb
+      POSTGRES_USER: todouser
+      POSTGRES_PASSWORD: todopass
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U todouser -d tododb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - todo-network
+
+  # InfluxDB for Metrics
+  influxdb:
+    image: influxdb:2.7-alpine
+    container_name: todo-influxdb
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: adminpass123
+      DOCKER_INFLUXDB_INIT_ORG: todoorg
+      DOCKER_INFLUXDB_INIT_BUCKET: metrics
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: my-super-secret-auth-token
+    ports:
+      - "8086:8086"
+    volumes:
+      - influxdb-data:/var/lib/influxdb2
+      - influxdb-config:/etc/influxdb2
+    networks:
+      - todo-network
+
+  # OpenTelemetry Collector - Central Telemetry Gateway
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    container_name: todo-otel-collector
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./otel-collector/otel-collector-config.yaml:/etc/otel-collector-config.yaml
+    ports:
+      - "4317:4317"   # OTLP gRPC receiver
+      - "4318:4318"   # OTLP HTTP receiver
+      - "8888:8888"   # Prometheus metrics exposed by the collector
+      - "8889:8889"   # Prometheus exporter metrics
+      - "13133:13133" # Health check extension
+      - "55679:55679" # zPages extension
+    depends_on:
+      - influxdb
+      - tempo
+    networks:
+      - todo-network
+
+  # Grafana Tempo for Distributed Tracing
+  tempo:
+    image: grafana/tempo:latest
+    container_name: todo-tempo
+    user: "0:0"  # Run as root to avoid permission issues with volumes
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./tempo/tempo.yaml:/etc/tempo.yaml
+      - tempo-data:/tmp/tempo
+    ports:
+      - "3200:3200"   # Tempo HTTP API
+      - "4319:4317"   # OTLP gRPC receiver (traces) - mapped to avoid conflict
+      - "4320:4318"   # OTLP HTTP receiver (traces) - mapped to avoid conflict
+    networks:
+      - todo-network
+
+  # Grafana Pyroscope for Continuous Profiling
+  pyroscope:
+    image: grafana/pyroscope:latest
+    container_name: todo-pyroscope
+    ports:
+      - "4040:4040"   # Pyroscope UI and API
+    volumes:
+      - pyroscope-data:/var/lib/pyroscope
+    networks:
+      - todo-network
+
+  # Grafana for Visualization
+  grafana:
+    image: grafana/grafana:latest
+    container_name: todo-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_INSTALL_PLUGINS: "grafana-clock-panel,grafana-pyroscope-app,pyroscope-panel,pyroscope-datasource"
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+    depends_on:
+      - influxdb
+      - tempo
+      - pyroscope
+    networks:
+      - todo-network
+
+  # Todo API Application
+  todoapi:
+    build:
+      context: ./TodoApi
+      dockerfile: Dockerfile
+    container_name: todo-api
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=tododb;Username=todouser;Password=todopass"
+      OpenTelemetry__OtlpEndpoint: "http://otel-collector:4317"      # All telemetry to OTel Collector
+      OpenTelemetry__TempoEndpoint: "http://otel-collector:4317"     # All telemetry to OTel Collector
+      DOTNET_EnableDiagnostics: 1
+      DOTNET_EnableDiagnostics_IPC: 0
+      DOTNET_EnableDiagnostics_Debugger: 0
+      DOTNET_EnableDiagnostics_Profiler: 1
+      # Pyroscope .NET Profiler Configuration
+      CORECLR_ENABLE_PROFILING: 1
+      CORECLR_PROFILER: "{BD1A650D-AC5D-4896-B64F-D6FA25D6B26A}"
+      CORECLR_PROFILER_PATH: "/app/Pyroscope.Profiler.Native.so"
+      LD_PRELOAD: "/app/Pyroscope.Linux.ApiWrapper.x64.so"
+      PYROSCOPE_APPLICATION_NAME: "todoapi"
+      PYROSCOPE_SERVER_ADDRESS: "http://pyroscope:4040"
+      PYROSCOPE_PROFILING_ENABLED: "1"
+      PYROSCOPE_PROFILING_ALLOCATION_ENABLED: "true"
+      PYROSCOPE_PROFILING_CONTENTION_ENABLED: "true"
+      PYROSCOPE_PROFILING_EXCEPTION_ENABLED: "true"
+      PYROSCOPE_PROFILING_HEAP_ENABLED: "true"
+      PYROSCOPE_PROFILING_LOCK_ENABLED: "true"
+      PYROSCOPE_PROFILING_CPU_ENABLED: "true"
+      PYROSCOPE_PROFILING_WALL_ENABLED: "true"
+      PYROSCOPE_LABELS: "environment=development,version=1.0.0"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+      pyroscope:
+        condition: service_started
+    networks:
+      - todo-network
+
+volumes:
+  postgres-data:
+  influxdb-data:
+  influxdb-config:
+  tempo-data:
+  grafana-data:
+  pyroscope-data:
+
+networks:
+  todo-network:
+    driver: bridge
